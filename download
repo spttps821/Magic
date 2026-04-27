@@ -1,0 +1,416 @@
+"""
+Tests for the Package 10 consistency validator (app/planning/consistency.py).
+
+Covers Layer 1 (intra-input consistency) and Layer 3 (plausibility) rules.
+Each rule has at least one positive test (fires correctly) and at least
+one negative test (does NOT fire on clean input). Layer 2 (cross-source
+reconciliation) is Build 4 and not tested here.
+"""
+import sys
+import os
+from decimal import Decimal
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from app.shared.enums import (
+    TransactionForm, EntityType, SellerType, ElectionType,
+)
+from app.shared.models import TaxInput, AssetDetail, ShareholderDetail
+from app.planning.models import ConsistencyIssueSeverity
+from app.planning.consistency import (
+    validate_consistency, has_errors, issues_as_warnings,
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _clean_stock_deal() -> TaxInput:
+    """Baseline: a clean S-corp stock sale. No consistency issues expected."""
+    return TaxInput(
+        transaction_form=TransactionForm.STOCK_SALE,
+        target_entity_type=EntityType.S_CORP,
+        buyer_entity_type=EntityType.C_CORP,
+        seller_type=SellerType.S_CORP_SHAREHOLDERS,
+        s_corp_all_shareholder_consent=True,
+        percent_acquired=Decimal("100"),
+        purchase_price=Decimal("100000000"),
+        target_aggregate_tax_basis=Decimal("20000000"),
+        election_made=ElectionType.SEC_338H10,
+        shareholder_list=[
+            ShareholderDetail("A", Decimal("60"), Decimal("5000000")),
+            ShareholderDetail("B", Decimal("40"), Decimal("3000000")),
+        ],
+    )
+
+
+def _find_issue(issues, rule_name):
+    for i in issues:
+        if i.rule_name == rule_name:
+            return i
+    return None
+
+
+def _passed(name):
+    print(f"  PASS: {name}")
+
+
+# ---------------------------------------------------------------------------
+# Clean baseline — no issues
+# ---------------------------------------------------------------------------
+
+def test_clean_input_produces_no_issues():
+    ti = _clean_stock_deal()
+    issues = validate_consistency(ti)
+    assert len(issues) == 0, f"Expected 0 issues, got {len(issues)}: {[i.rule_name for i in issues]}"
+    assert not has_errors(issues)
+    _passed("Clean stock deal → 0 consistency issues")
+
+
+# ---------------------------------------------------------------------------
+# Layer 1 — election vs entity type compatibility
+# ---------------------------------------------------------------------------
+
+def test_sec338h10_on_partnership_target_errors():
+    ti = _clean_stock_deal()
+    ti.target_entity_type = EntityType.PARTNERSHIP
+    issues = validate_consistency(ti)
+    issue = _find_issue(issues, "election_requires_corp_target")
+    assert issue is not None, "Should flag §338(h)(10) on partnership target"
+    assert issue.severity == ConsistencyIssueSeverity.ERROR
+    _passed("§338(h)(10) + PARTNERSHIP target → ERROR")
+
+
+def test_sec338g_on_llc_dre_errors():
+    ti = _clean_stock_deal()
+    ti.target_entity_type = EntityType.LLC_DRE
+    ti.election_made = ElectionType.SEC_338G
+    issues = validate_consistency(ti)
+    assert _find_issue(issues, "election_requires_corp_target") is not None
+    _passed("§338(g) + LLC_DRE target → ERROR")
+
+
+def test_sec754_on_corporate_target_errors():
+    ti = _clean_stock_deal()
+    ti.election_made = ElectionType.SEC_754
+    issues = validate_consistency(ti)
+    issue = _find_issue(issues, "sec_754_requires_partnership_target")
+    assert issue is not None
+    assert issue.severity == ConsistencyIssueSeverity.ERROR
+    _passed("§754 + S corp target → ERROR")
+
+
+def test_sec338h10_on_asset_sale_form_errors():
+    ti = _clean_stock_deal()
+    ti.transaction_form = TransactionForm.ASSET_SALE
+    issues = validate_consistency(ti)
+    assert _find_issue(issues, "stock_election_requires_stock_sale") is not None
+    _passed("§338(h)(10) + ASSET_SALE form → ERROR")
+
+
+# ---------------------------------------------------------------------------
+# Layer 1 — S corp completeness
+# ---------------------------------------------------------------------------
+
+def test_s_corp_without_shareholder_list_warns():
+    ti = _clean_stock_deal()
+    ti.shareholder_list = None
+    issues = validate_consistency(ti)
+    issue = _find_issue(issues, "s_corp_missing_shareholder_list")
+    assert issue is not None
+    assert issue.severity == ConsistencyIssueSeverity.WARN
+    _passed("S corp without shareholder_list → WARN (not ERROR — directional answer still useful)")
+
+
+def test_s_corp_consent_refused_warns():
+    ti = _clean_stock_deal()
+    ti.s_corp_all_shareholder_consent = False
+    issues = validate_consistency(ti)
+    issue = _find_issue(issues, "s_corp_consent_refused")
+    assert issue is not None
+    assert issue.severity == ConsistencyIssueSeverity.WARN
+    _passed("S corp consent = False → WARN")
+
+
+def test_ccorp_without_shareholder_list_no_warning():
+    ti = _clean_stock_deal()
+    ti.target_entity_type = EntityType.C_CORP
+    ti.seller_type = SellerType.C_CORP
+    ti.shareholder_list = None  # appropriate for C corp
+    ti.s_corp_all_shareholder_consent = None  # not applicable
+    issues = validate_consistency(ti)
+    assert _find_issue(issues, "s_corp_missing_shareholder_list") is None
+    _passed("C corp without shareholder_list → no S-corp warning (correctly scoped)")
+
+
+# ---------------------------------------------------------------------------
+# Layer 1 — percent_acquired bounds
+# ---------------------------------------------------------------------------
+
+def test_percent_acquired_zero_errors():
+    ti = _clean_stock_deal()
+    ti.percent_acquired = Decimal("0")
+    issues = validate_consistency(ti)
+    assert _find_issue(issues, "percent_acquired_non_positive") is not None
+    _passed("percent_acquired = 0 → ERROR")
+
+
+def test_percent_acquired_above_100_errors():
+    ti = _clean_stock_deal()
+    ti.percent_acquired = Decimal("101")
+    issues = validate_consistency(ti)
+    assert _find_issue(issues, "percent_acquired_above_100") is not None
+    _passed("percent_acquired = 101 → ERROR")
+
+
+# ---------------------------------------------------------------------------
+# Layer 1 — shareholder percentages sum
+# ---------------------------------------------------------------------------
+
+def test_shareholder_percentages_dont_sum_errors():
+    ti = _clean_stock_deal()
+    ti.shareholder_list = [
+        ShareholderDetail("A", Decimal("60"), Decimal("5000000")),
+        ShareholderDetail("B", Decimal("30"), Decimal("3000000")),  # only 90%
+    ]
+    issues = validate_consistency(ti)
+    issue = _find_issue(issues, "shareholder_percentages_dont_sum")
+    assert issue is not None
+    assert issue.severity == ConsistencyIssueSeverity.ERROR
+    assert "90" in issue.message
+    _passed("Shareholder pct sum = 90% → ERROR")
+
+
+def test_shareholder_percentages_tolerance_within_bounds():
+    ti = _clean_stock_deal()
+    # 99.7% — within the 0.5% tolerance
+    ti.shareholder_list = [
+        ShareholderDetail("A", Decimal("59.9"), Decimal("5000000")),
+        ShareholderDetail("B", Decimal("39.8"), Decimal("3000000")),
+    ]
+    issues = validate_consistency(ti)
+    assert _find_issue(issues, "shareholder_percentages_dont_sum") is None
+    _passed("Shareholder pct sum = 99.7% → within tolerance, no error")
+
+
+# ---------------------------------------------------------------------------
+# Layer 1 — depreciation vs basis
+# ---------------------------------------------------------------------------
+
+def test_depreciation_exceeding_basis_warns():
+    ti = _clean_stock_deal()
+    ti.asset_classes = [
+        AssetDetail(
+            asset_class="V", description="Equipment",
+            fmv=Decimal("1000000"), tax_basis=Decimal("500000"),
+            depreciation_taken=Decimal("600000"),  # > basis
+        ),
+    ]
+    issues = validate_consistency(ti)
+    issue = _find_issue(issues, "depreciation_exceeds_basis")
+    assert issue is not None
+    assert issue.severity == ConsistencyIssueSeverity.WARN
+    _passed("depreciation > basis on an asset → WARN (basis may be adjusted-basis, not original)")
+
+
+# ---------------------------------------------------------------------------
+# Layer 3 — gain ratio
+# ---------------------------------------------------------------------------
+
+def test_very_high_gain_ratio_warns():
+    ti = _clean_stock_deal()
+    ti.purchase_price = Decimal("500000000")
+    ti.target_aggregate_tax_basis = Decimal("10000000")  # 50x ratio
+    issues = validate_consistency(ti)
+    assert _find_issue(issues, "gain_ratio_very_high") is not None
+    _passed("Gain ratio 50x → WARN")
+
+
+def test_very_low_gain_ratio_warns():
+    ti = _clean_stock_deal()
+    ti.purchase_price = Decimal("10000000")
+    ti.target_aggregate_tax_basis = Decimal("100000000")  # 0.1x — loss deal
+    issues = validate_consistency(ti)
+    assert _find_issue(issues, "gain_ratio_very_low") is not None
+    _passed("Gain ratio 0.1x → WARN (loss transaction indicator)")
+
+
+def test_normal_gain_ratio_no_warning():
+    ti = _clean_stock_deal()
+    # 5x is a normal premium deal
+    ti.purchase_price = Decimal("100000000")
+    ti.target_aggregate_tax_basis = Decimal("20000000")
+    issues = validate_consistency(ti)
+    assert _find_issue(issues, "gain_ratio_very_high") is None
+    assert _find_issue(issues, "gain_ratio_very_low") is None
+    _passed("Gain ratio 5x → no warnings")
+
+
+def test_zero_basis_does_not_error():
+    """
+    Zero basis is legitimate (e.g., fully amortized intangibles) and we
+    can't compute a ratio — should silently skip rather than divide-by-zero.
+    """
+    ti = _clean_stock_deal()
+    ti.target_aggregate_tax_basis = Decimal("0")
+    issues = validate_consistency(ti)
+    # Should not crash, should not produce gain-ratio issues
+    assert _find_issue(issues, "gain_ratio_very_high") is None
+    assert _find_issue(issues, "gain_ratio_very_low") is None
+    _passed("Zero basis: no crash, no gain-ratio issues")
+
+
+# ---------------------------------------------------------------------------
+# Layer 3 — deal size sanity
+# ---------------------------------------------------------------------------
+
+def test_negative_purchase_price_errors():
+    ti = _clean_stock_deal()
+    ti.purchase_price = Decimal("-1000000")
+    issues = validate_consistency(ti)
+    assert _find_issue(issues, "negative_purchase_price") is not None
+    _passed("Negative purchase price → ERROR")
+
+
+def test_negative_liabilities_errors():
+    ti = _clean_stock_deal()
+    ti.liabilities_assumed = Decimal("-500000")
+    issues = validate_consistency(ti)
+    assert _find_issue(issues, "negative_liabilities") is not None
+    _passed("Negative liabilities → ERROR")
+
+
+def test_buyer_costs_exceeding_price_warns():
+    ti = _clean_stock_deal()
+    ti.purchase_price = Decimal("1000000")
+    ti.transaction_costs_buyer = Decimal("2000000")
+    issues = validate_consistency(ti)
+    assert _find_issue(issues, "buyer_costs_exceed_price") is not None
+    _passed("Buyer costs > purchase price → WARN (likely typo)")
+
+
+# ---------------------------------------------------------------------------
+# Layer 3 — asset FMV vs anchor
+# ---------------------------------------------------------------------------
+
+def test_asset_fmv_greatly_below_anchor_warns():
+    ti = _clean_stock_deal()
+    ti.purchase_price = Decimal("100000000")
+    ti.liabilities_assumed = Decimal("20000000")
+    # Only $10M of assets vs $120M anchor — very large residual goodwill implied
+    ti.asset_classes = [
+        AssetDetail("I", "Cash", Decimal("10000000"), Decimal("10000000")),
+    ]
+    issues = validate_consistency(ti)
+    assert _find_issue(issues, "asset_fmv_greatly_below_anchor") is not None
+    _passed("Asset FMVs ≪ anchor → WARN (large goodwill residual implied)")
+
+
+def test_asset_fmv_reasonably_matches_anchor_no_warning():
+    ti = _clean_stock_deal()
+    ti.purchase_price = Decimal("100000000")
+    ti.liabilities_assumed = Decimal("20000000")
+    # $100M of assets + goodwill will be $20M residual — normal
+    ti.asset_classes = [
+        AssetDetail("I", "Cash", Decimal("10000000"), Decimal("10000000")),
+        AssetDetail("V", "PP&E", Decimal("50000000"), Decimal("30000000")),
+        AssetDetail("VI", "Intangibles", Decimal("40000000"), Decimal("5000000")),
+    ]
+    issues = validate_consistency(ti)
+    assert _find_issue(issues, "asset_fmv_greatly_below_anchor") is None
+    assert _find_issue(issues, "asset_fmv_greatly_exceeds_anchor") is None
+    _passed("Asset FMVs reasonably match anchor → no warning")
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def test_has_errors_true_when_error_present():
+    ti = _clean_stock_deal()
+    ti.percent_acquired = Decimal("150")
+    issues = validate_consistency(ti)
+    assert has_errors(issues) is True
+    _passed("has_errors returns True when ERROR present")
+
+
+def test_has_errors_false_when_only_warnings():
+    ti = _clean_stock_deal()
+    ti.s_corp_all_shareholder_consent = False  # WARN
+    issues = validate_consistency(ti)
+    assert has_errors(issues) is False
+    _passed("has_errors returns False when only WARN issues")
+
+
+def test_issues_as_warnings_filters_only_warn():
+    ti = _clean_stock_deal()
+    ti.percent_acquired = Decimal("150")  # ERROR
+    ti.s_corp_all_shareholder_consent = False  # WARN
+    issues = validate_consistency(ti)
+    warnings = issues_as_warnings(issues)
+    assert len(warnings) == 1, f"Expected 1 warning string, got {len(warnings)}"
+    assert "s_corp_consent_refused" in warnings[0]
+    _passed("issues_as_warnings filters to WARN-only")
+
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+
+def run_all():
+    tests = [
+        test_clean_input_produces_no_issues,
+        # Layer 1 — election/entity
+        test_sec338h10_on_partnership_target_errors,
+        test_sec338g_on_llc_dre_errors,
+        test_sec754_on_corporate_target_errors,
+        test_sec338h10_on_asset_sale_form_errors,
+        # Layer 1 — S corp
+        test_s_corp_without_shareholder_list_warns,
+        test_s_corp_consent_refused_warns,
+        test_ccorp_without_shareholder_list_no_warning,
+        # Layer 1 — percent bounds
+        test_percent_acquired_zero_errors,
+        test_percent_acquired_above_100_errors,
+        # Layer 1 — shareholder sum
+        test_shareholder_percentages_dont_sum_errors,
+        test_shareholder_percentages_tolerance_within_bounds,
+        # Layer 1 — depreciation
+        test_depreciation_exceeding_basis_warns,
+        # Layer 3 — gain ratio
+        test_very_high_gain_ratio_warns,
+        test_very_low_gain_ratio_warns,
+        test_normal_gain_ratio_no_warning,
+        test_zero_basis_does_not_error,
+        # Layer 3 — deal size
+        test_negative_purchase_price_errors,
+        test_negative_liabilities_errors,
+        test_buyer_costs_exceeding_price_warns,
+        # Layer 3 — asset FMV
+        test_asset_fmv_greatly_below_anchor_warns,
+        test_asset_fmv_reasonably_matches_anchor_no_warning,
+        # Helpers
+        test_has_errors_true_when_error_present,
+        test_has_errors_false_when_only_warnings,
+        test_issues_as_warnings_filters_only_warn,
+    ]
+    passed = 0
+    failed = 0
+    for t in tests:
+        try:
+            t()
+            passed += 1
+        except AssertionError as e:
+            print(f"  FAIL: {t.__name__}: {e}")
+            failed += 1
+        except Exception as e:
+            print(f"  ERROR: {t.__name__}: {type(e).__name__}: {e}")
+            failed += 1
+    print(f"\n=== RESULTS: {passed} passed, {failed} failed out of {len(tests)} ===")
+    if failed:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    run_all()
